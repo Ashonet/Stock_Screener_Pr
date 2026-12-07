@@ -1,1 +1,4 @@
 dbt-duckdb==1.11.0
+# Must match the major.minor of the `duckdb` Node client in package-lock.json.
+# Unpinned, pip pulled 2.x, whose database files the 1.4 client cannot open.
+duckdb==1.4.4
