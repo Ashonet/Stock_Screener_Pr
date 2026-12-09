@@ -16,6 +16,10 @@
 -- interest coverage, and a leverage band appropriate to property.
 --
 -- Thresholds are screening heuristics, not a validated model.
+--
+-- `score_version` mirrors SCORE_VERSION in lib/score.js and is bumped with it.
+-- Version 2 added ROIC and EV/FCF for operating companies outside financials,
+-- and `business_score`, the overall without its valuation pillar.
 
 with security as (
 
@@ -326,8 +330,13 @@ streaks as (
         symbol,
         -- The first window that failed to rise ends the streak; if none failed,
         -- the streak runs the whole observed history.
-        coalesce(min(case when not rose then window_index end), max(window_index)) as raise_streak,
-        max(window_index) as windows_compared
+        --
+        -- count(*), not max(window_index). The oldest window has nothing before
+        -- it to compare against and is filtered out below, so with windows 0..8
+        -- there are eight comparisons numbered 0..7, and an unbroken record is
+        -- eight raises rather than seven.
+        coalesce(min(case when not rose then window_index end), count(*)) as raise_streak,
+        count(*) as windows_compared
     from (
         select
             symbol,
@@ -348,10 +357,38 @@ base as (
         s.sector,
         s.industry,
         s.is_reit,
+        -- Banks, insurers and asset managers: debt is their raw material, so
+        -- invested capital and enterprise value do not mean what they mean
+        -- elsewhere. lib/score.js isFinancial() draws the same line.
+        --
+        -- Brokers, exchanges and data vendors are filed under the sector and
+        -- run on fees rather than on a balance sheet, so they are scored like
+        -- any other company. The card networks are named because Yahoo files
+        -- them under Credit Services beside the lenders and no statement line
+        -- separates the two reliably.
+        coalesce(
+            s.sector ilike '%financial%'
+            and coalesce(s.industry, '') not in ('Insurance Brokers', 'Financial Data & Stock Exchanges')
+            and s.symbol not in ('V', 'MA', 'PYPL'),
+            false
+        ) as is_financial,
         s.market_cap,
         s.currency,
 
         l.period_end as fiscal_year_end,
+        l.ebit,
+        l.ebitda,
+        l.stockholdersequity,
+        l.totaldebt,
+        l.cashandcashequivalents,
+        -- The reported rate where it is believable, the implied one where it
+        -- is not, and the statutory rate as the last resort.
+        case
+            when l.taxrateforcalcs between 0 and 0.5 then l.taxrateforcalcs
+            when l.pretaxincome > 0 and l.taxprovision / l.pretaxincome between 0 and 0.5
+                then l.taxprovision / l.pretaxincome
+            else 0.21
+        end as tax_rate,
         l.ffo,
         l.netincome,
         l.totalrevenue,
@@ -410,7 +447,8 @@ base as (
         end as per_share_cagr_pct,
         {{ cagr('dw.older_year_amount', 'dw.latest_year_amount', 'dw.dividend_years') }} as dividend_cagr_pct,
 
-        case when l.totalrevenue > 0 then l.freecashflow / nullif(s.market_cap, 0) * 100 end as fcf_yield_pct
+        case when l.totalrevenue > 0 then l.freecashflow / nullif(s.market_cap, 0) * 100 end as fcf_yield_pct,
+        l.ffo / nullif(s.market_cap, 0) * 100 as ffo_yield_pct
 
     from security s
     join latest l using (symbol)
@@ -428,6 +466,31 @@ flagged as (
 
     select
         *,
+        -- The capital-based measures apply to operating companies outside
+        -- financials only.
+        not coalesce(is_reit, false) and not is_financial as capital_based,
+
+        -- Return on invested capital: after-tax operating profit over debt plus
+        -- equity, net of cash. ROE alone flatters leverage and buybacks, which
+        -- shrink its denominator without the business earning any more.
+        case
+            when not coalesce(is_reit, false) and not is_financial
+             and ebit is not null and totaldebt is not null and stockholdersequity is not null
+             and totaldebt + stockholdersequity - coalesce(cashandcashequivalents, 0) > 0
+            then ebit * (1 - tax_rate)
+                 / (totaldebt + stockholdersequity - coalesce(cashandcashequivalents, 0)) * 100
+        end as roic_pct,
+
+        -- Enterprise value over free cash flow: the whole business, debt
+        -- included, priced on the cash it produced.
+        not coalesce(is_reit, false) and not is_financial
+            and market_cap + net_debt > 0 and freecashflow is not null as ev_priced,
+        case
+            when not coalesce(is_reit, false) and not is_financial
+             and market_cap + net_debt > 0 and freecashflow > 0
+            then (market_cap + net_debt) / freecashflow
+        end as ev_to_fcf,
+
         -- Is the dividend a real claim on cash flow, worth grading for safety?
         -- Apple yields 0.35% but pays out ~15% of free cash flow with a long
         -- raise record, so yes. NVIDIA's is a rounding error on both counts.
@@ -460,7 +523,15 @@ scored as (
         end as s_payout,
         case when pays_dividend then {{ score_between('raise_streak', 0, 10) }} end as s_streak,
 
-        {{ score_between('net_debt_to_ebitda', 'case when is_reit then 8 else 4.5 end', 'case when is_reit then 4.5 else 1 end') }} as s_leverage,
+        -- The ratio only means something on positive EBITDA, so the two cases
+        -- without it are decided directly: net cash cannot be over-levered,
+        -- and debt with nothing earned to service it is the worst reading.
+        case
+            when net_debt is null or ebitda is null then null
+            when net_debt <= 0 then 100
+            when ebitda <= 0 then 0
+            else {{ score_between('net_debt_to_ebitda', 'case when is_reit then 8 else 4.5 end', 'case when is_reit then 4.5 else 1 end') }}
+        end as s_leverage,
         {{ score_between('interest_coverage', 'case when is_reit then 2 else 3 end', 'case when is_reit then 5.5 else 15 end') }} as s_coverage,
         {{ score_between('debt_to_assets', 'case when is_reit then 0.65 else 0.6 end', 'case when is_reit then 0.30 else 0.20 end') }} as s_debt_assets,
 
@@ -472,10 +543,22 @@ scored as (
              else {{ score_between('operating_margin_pct', 5, 30) }} end as s_margin,
         case when is_reit then {{ score_between('ffo_margin_pct', 30, 65) }}
              else {{ score_between('return_on_equity_pct', 5, 25) }} end as s_returns,
+        {{ score_between('roic_pct', 6, 25) }} as s_roic,
+        -- Burning cash is the worst multiple rather than a missing one, so it
+        -- scores zero instead of dropping out.
+        case
+            when not coalesce(ev_priced, false) then null
+            when freecashflow <= 0 then 0
+            else {{ score_between('ev_to_fcf', 40, 12) }}
+        end as s_ev_fcf,
 
         case when is_reit then {{ score_between('price_to_ffo', 28, 13) }}
              else {{ score_between('trailing_pe', 35, 12) }} end as s_valuation_multiple,
+        -- Where EV/FCF is scored it replaces the cash-flow yield fallback: the
+        -- same cash against the equity alone would count one fact twice.
         case when yield_history_usable then {{ score_between('yield_vs_history', 0.7, 1.3) }}
+             when capital_based then null
+             when is_reit then {{ score_between('ffo_yield_pct', 2, 8) }}
              else {{ score_between('fcf_yield_pct', 2, 8) }} end as s_valuation_yield,
         {{ score_between('multiple_vs_history', 1.3, 0.7) }} as s_valuation_history,
         {{ score_between('multiple_vs_peers', 1.3, 0.7) }} as s_valuation_peers
@@ -488,22 +571,38 @@ pillars as (
 
     select
         *,
-        {{ weighted_score([['s_payout', 0.55], ['s_streak', 0.45]]) }} as pillar_dividend,
-        {{ weighted_score([['s_leverage', 0.5], ['s_coverage', 0.3], ['s_debt_assets', 0.2]]) }} as pillar_balance_sheet,
-        {{ weighted_score([['s_revenue_growth', 0.35], ['s_per_share_growth', 0.4], ['s_dividend_growth', 0.25]]) }} as pillar_growth,
-        {{ weighted_score([['s_margin', 0.5], ['s_returns', 0.5]]) }} as pillar_profitability,
+        -- Each pillar is rounded here, before it is blended. The pillars are
+        -- shown as whole numbers, and an overall built from the unrounded ones
+        -- can land a point away from what the displayed pillars add up to.
+        -- lib/score.js blends the rounded pillars for the same reason.
+        round({{ weighted_score([['s_payout', 0.55], ['s_streak', 0.45]]) }}) as pillar_dividend,
+        round({{ weighted_score([['s_leverage', 0.5], ['s_coverage', 0.3], ['s_debt_assets', 0.2]]) }}) as pillar_balance_sheet,
+        round({{ weighted_score([['s_revenue_growth', 0.35], ['s_per_share_growth', 0.4], ['s_dividend_growth', 0.25]]) }}) as pillar_growth,
+        round(case
+            when capital_based then {{ weighted_score([['s_margin', 0.4], ['s_roic', 0.4], ['s_returns', 0.2]]) }}
+            else {{ weighted_score([['s_margin', 0.5], ['s_returns', 0.5]]) }}
+        end) as pillar_profitability,
         -- The absolute multiple keeps a quarter of the weight rather than the
         -- 0.6 it held alone: it is the only component that can see company and
         -- industry inflate together, and the worst of the three at judging
         -- whether any one multiple is deserved. weighted_score renormalises
         -- over what is non-null, so a company without enough history or peers
         -- falls back toward the absolute reading rather than losing the pillar.
-        {{ weighted_score([
-            ['s_valuation_multiple', 0.25],
-            ['s_valuation_history', 0.30],
-            ['s_valuation_peers', 0.25],
-            ['s_valuation_yield', 0.20]
-        ]) }} as pillar_valuation
+        round(case
+            when capital_based then {{ weighted_score([
+                ['s_valuation_multiple', 0.20],
+                ['s_valuation_history', 0.25],
+                ['s_valuation_peers', 0.20],
+                ['s_ev_fcf', 0.20],
+                ['s_valuation_yield', 0.15]
+            ]) }}
+            else {{ weighted_score([
+                ['s_valuation_multiple', 0.25],
+                ['s_valuation_history', 0.30],
+                ['s_valuation_peers', 0.25],
+                ['s_valuation_yield', 0.20]
+            ]) }}
+        end) as pillar_valuation
     from scored
 
 ),
@@ -519,6 +618,19 @@ overall as (
             ['pillar_profitability', 0.15],
             ['pillar_valuation', 0.15]
         ]) }} as overall_score,
+
+        -- The same blend without the price: how good the business is, apart
+        -- from how much of it today's price buys.
+        {{ weighted_score([
+            ['pillar_dividend', 0.25],
+            ['pillar_balance_sheet', 0.25],
+            ['pillar_growth', 0.20],
+            ['pillar_profitability', 0.15]
+        ]) }} as business_score_raw,
+        (case when pillar_dividend      is not null then 0.25 else 0 end
+       + case when pillar_balance_sheet is not null then 0.25 else 0 end
+       + case when pillar_growth        is not null then 0.20 else 0 end
+       + case when pillar_profitability is not null then 0.15 else 0 end) * 100 as business_coverage_pct,
 
         -- Coverage: how much of the weighting actually had data behind it.
         (case when pillar_dividend      is not null then 0.25 else 0 end
@@ -569,6 +681,9 @@ select
         else 'F'
     end as grade,
     round(coverage_pct) as coverage_pct,
+    -- Held to the same 40% floor as the overall.
+    case when business_coverage_pct >= 40 then round(business_score_raw) end as business_score,
+    2 as score_version,
 
     round(pillar_dividend)      as pillar_dividend,
     round(pillar_balance_sheet) as pillar_balance_sheet,
@@ -592,6 +707,8 @@ select
     operating_margin_pct,
     ffo_margin_pct,
     return_on_equity_pct,
+    roic_pct,
+    ev_to_fcf,
     price_to_ffo,
     trailing_pe,
     current_multiple,

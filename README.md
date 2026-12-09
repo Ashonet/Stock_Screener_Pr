@@ -284,9 +284,48 @@ Using EBIT for a REIT's coverage charges it for a non-cash cost it never funds
 and roughly halves the apparent figure: Realty Income reads 2.0× on EBIT and
 4.3× on EBITDA.
 
-The SQL model reproduces the original JavaScript scorer pillar-for-pillar (O
-94/62/46/96/68, UNP 43/48/30/100/39), which is how the rounding bug above got
-caught.
+**Two numbers, not one.** Beside the overall, `business_score` is the same blend
+without the valuation pillar. How good a company is and how much of it a price
+buys are different questions: a wonderful business on 50 times earnings and a
+mediocre one on 7 answer them in opposite directions, and one blended figure
+cannot say which is in front of you. The grade stays on the overall.
+
+**Capital-based measures.** For operating companies outside financials, two
+inputs were added in scoring method 2:
+
+| Input | Pillar | Why |
+|---|---|---|
+| ROIC, after-tax EBIT over debt plus equity net of cash (6-25%) | Profitability, 40% beside margin 40% and ROE 20% | ROE is lifted by leverage and buybacks, which shrink its denominator without the business earning more. ROIC counts the debt. |
+| EV / free cash flow (40-12×) | Valuation, 20% | P/E prices the equity on accounting earnings; this prices the debt as well, on cash. It replaces the free-cash-flow yield fallback, which is the same cash against the equity alone. |
+
+Banks, insurers, asset managers and lenders are scored without either, as REITs
+are. Debt is a bank's raw material rather than its financing, so invested
+capital and enterprise value do not mean for it what they mean elsewhere. The
+line is drawn by industry, not by sector: insurance brokers, exchanges and data
+vendors are filed under Financial Services and run on fees, so they are scored
+like any other company. The card networks (V, MA, PYPL) are named outright,
+because Yahoo files them under Credit Services beside the lenders that issue the
+cards and no statement line separates the two reliably.
+
+**The method is versioned.** `score_version` is stamped on every stored
+snapshot, mirroring `SCORE_VERSION` in `lib/score.js`. A change of method moves
+every score at once for a reason that has nothing to do with any company, so
+`fct_score_history` leaves the move across that boundary null and the movers
+view will not compare two snapshots taken under different methods.
+
+The SQL model reproduces the JavaScript scorer exactly, and `test/parity.test.js`
+holds it to that: it scores a sample of companies both ways and fails on any
+difference in a pillar, the overall, the business score or the grade. It runs in
+CI after the warehouse build, and skips where no warehouse exists.
+
+It was written after the two had already drifted, and its first run found six
+differences that nothing else had: a loss-maker with debt scored a perfect
+leverage figure in JavaScript and none in SQL; SQL counted an unbroken dividend
+record one year short; JavaScript measured growth to a stale year when the
+latest was unreported; the two estimated dividend frequency over different
+windows; a REIT with negative FFO read as the cheapest in the list; and the
+overall was blended from unrounded pillars in one and rounded pillars in the
+other. One company read 39 on the screener and 55 on its own page.
 
 ### Score history
 
@@ -419,6 +458,14 @@ a live statement set is still used even when the profile call failed.
 Stored data is labelled with its date rather than passed off as current, and a
 a symbol outside the tracked universe still degrades honestly: there is nothing
 stored to serve, and saying so beats inventing it.
+
+**Statements with lines missing**: the live statement feed sometimes answers with
+whole lines left out (revenue, EPS, EBITDA and share count as empty series,
+everything else intact). Nothing errors, so the score would quietly grade on
+what is left. `lib/statements.js` fills only the gaps from the stored
+statements for the same period, never overwrites a figure the feed did supply,
+and the page says which lines were filled. The pipeline does not use it: the
+extract records what the source said, including what it left out.
 
 **Screener**: every scored security ranked, sortable on any column, filterable
 by index, sector and scoring basis.
@@ -620,6 +667,14 @@ and 40% with distributions, so **90% of its return is the dividend**, against
 `close` for splits only, so running both through the same rebasing gives the
 split exactly, with no reinvestment model of ours to be wrong about.
 
+### Business against valuation
+
+The screener plots every company by business score against valuation score, and
+three presets narrow the table to a corner of it: strong and cheap, strong but
+dear, weak but cheap. The lines they are drawn on (70 and 45 for the business,
+60 and 40 for valuation) are screening lines rather than findings, and the band
+between them is left unnamed on purpose.
+
 ### Does the score predict anything?
 
 The Compare view's second tab answers the question the rest of the project
@@ -641,6 +696,12 @@ not, because equal-weight means are carried by a few holdings, and one 39x
 position lifts a sixty-stock basket by tens of points on its own. Both are
 reported for exactly that reason: the mean is what the basket really earned and
 the median is what its typical member did.
+
+The study can be formed on the overall grade, on the business score alone, or on
+the valuation pillar alone, which separates two questions the overall blends:
+whether better companies did better, and whether cheaper ones did. A past
+valuation grade rests on the absolute multiple and yield only, since where a
+multiple stood against its own history and its peers is known for today alone.
 
 Six years of one market regime is not evidence about a scoring method, the
 universe is today's index so departed companies are missing, and the low grades

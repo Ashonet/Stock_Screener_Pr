@@ -16,14 +16,15 @@ import { fileURLToPath } from 'node:url';
 import * as yahoo from './lib/yahoo.js';
 import { UpstreamError } from './lib/yahoo.js';
 import { buildProfile, dividendsByYear, quoteFromChart } from './lib/profile.js';
-import { buildScore } from './lib/score.js';
+import { buildScore, gradeFor } from './lib/score.js';
 import { multipleSeries, valuationContext } from './lib/valuation.js';
 import { storedAsOf } from './lib/freshness.js';
 import { parseHoldings, buildValueSeries, priceHoldings } from './lib/portfolio.js';
 import { buildIncome, buildIncomeProjection } from './lib/income.js';
 import { buildComparison } from './lib/compare.js';
 import { buildScoreHistory, scoreOnDate } from './lib/scoreHistory.js';
-import { gradePortfolios, gradesAsOf, GRADE_ORDER } from './lib/gradeStudy.js';
+import { fillStatementGaps, hasGaps } from './lib/statements.js';
+import { gradePortfolios, gradesAsOf, GRADE_ORDER, STUDY_MEASURES } from './lib/gradeStudy.js';
 import { buildPortfolioScoreHistory } from './lib/portfolioScore.js';
 import { findDips } from './lib/dips.js';
 import {
@@ -95,6 +96,22 @@ function addDays(isoDate, days) {
 }
 
 /**
+ * Live statements, with any line the feed left out taken from the warehouse.
+ *
+ * Resolves to `{ rows, filled, derived }` rather than bare rows so the view can
+ * say which lines are stored rather than live. See lib/statements.js for why
+ * this is needed at all, and why the pipeline does not use it.
+ */
+function statementsFor(symbol, period) {
+  return cached(`fin:${symbol}:${period}`, TTL.financials, async () => {
+    const live = await yahoo.getFinancials(symbol, period);
+    if (!hasGaps(live)) return { rows: live, filled: [], derived: [] };
+    const stored = warehouse.isReady() ? await warehouse.statements(symbol, period).catch(() => []) : [];
+    return fillStatementGaps(live, stored);
+  });
+}
+
+/**
  * Every tracked company, graded at each of its past year ends.
  *
  * Shared by the grade study and by a wallet's score history, and cached for six
@@ -115,7 +132,10 @@ function gradeTimelines() {
       const rows = financials.get(security.symbol);
       if (!rows?.length) continue;
       const history = buildScoreHistory({
-        summary: { summaryProfile: { industry: security.industry } },
+        // Sector and symbol as well as industry: the scorer uses all three to
+        // decide whether a company is a financial, and without them every
+        // bank in a recomputed history was graded on ROIC and EV/FCF.
+        summary: { summaryProfile: { industry: security.industry, sector: security.sector }, price: { symbol: security.symbol } },
         financials: rows,
         dividendPayments: dividends.get(security.symbol) ?? [],
         closes: closes.get(security.symbol) ?? [],
@@ -160,7 +180,7 @@ function scoreUniverseOn(inputs, date, periodType) {
     const rows = inputs.financials.get(security.symbol);
     if (!rows?.length) continue;
     const scored = scoreOnDate({
-      summary: { summaryProfile: { industry: security.industry } },
+      summary: { summaryProfile: { industry: security.industry, sector: security.sector }, price: { symbol: security.symbol } },
       financials: rows,
       dividendPayments: inputs.dividends.get(security.symbol) ?? [],
       closes: inputs.closes.get(security.symbol) ?? [],
@@ -405,19 +425,19 @@ const routes = {
     // so one upstream hiccup degrades a panel instead of the whole page.
     const [summaryRes, financialsRes, annualRes, historyRes] = await Promise.allSettled([
       cached(`summary:${symbol}`, TTL.profile, () => yahoo.getSummary(symbol)),
-      cached(`fin:${symbol}:${period}`, TTL.financials, () => yahoo.getFinancials(symbol, period)),
+      statementsFor(symbol, period),
       // The scorer always reasons on full financial years, whichever period the
       // chart is showing. When period is already annual this is the same cache
       // entry, so it costs nothing.
-      cached(`fin:${symbol}:annual`, TTL.financials, () => yahoo.getFinancials(symbol, 'annual')),
+      statementsFor(symbol, 'annual'),
       // Long history: the complete dividend record plus monthly closes.
       cached(`history:${symbol}`, TTL.financials, () => yahoo.getLongHistory(symbol)),
     ]);
 
     const live = {
       summary: summaryRes.status === 'fulfilled' ? summaryRes.value : null,
-      financials: financialsRes.status === 'fulfilled' ? financialsRes.value : null,
-      annual: annualRes.status === 'fulfilled' ? annualRes.value : null,
+      financials: financialsRes.status === 'fulfilled' ? financialsRes.value.rows : null,
+      annual: annualRes.status === 'fulfilled' ? annualRes.value.rows : null,
       history: historyRes.status === 'fulfilled' ? historyRes.value : null,
     };
 
@@ -508,7 +528,8 @@ const routes = {
     const quarterlyRows =
       period === 'quarterly'
         ? financials
-        : await cached(`fin:${symbol}:quarterly`, TTL.financials, () => yahoo.getFinancials(symbol, 'quarterly'))
+        : await statementsFor(symbol, 'quarterly')
+            .then((s) => s.rows)
             .catch(() => (warehouse.isReady() ? warehouse.securityBundle(symbol, { period: 'quarterly' }).then((b) => b?.financials ?? []).catch(() => []) : []));
 
     const historyInput = { summary, dividendPayments, closes };
@@ -529,6 +550,16 @@ const routes = {
     if (!live.summary && stored?.summary) servedFromWarehouse.push('fundamentals');
     if (!live.financials && stored?.financials?.length) servedFromWarehouse.push('financials');
 
+    // Lines the live statements arrived without. Reported separately from a
+    // fallback: the feed answered, it just left these out.
+    const completed = [financialsRes, annualRes]
+      .filter((res) => res.status === 'fulfilled')
+      .map((res) => res.value);
+    const statementLines = {
+      stored: [...new Set(completed.flatMap((c) => c.filled))],
+      derived: [...new Set(completed.flatMap((c) => c.derived))],
+    };
+
     const degraded = [];
     if (!live.summary && !stored?.summary) degraded.push('fundamentals');
     if (!live.financials && !stored?.financials?.length) degraded.push('financials');
@@ -543,6 +574,7 @@ const routes = {
       scoreHistory,
       degraded,
       servedFromWarehouse,
+      statementLines,
       // Dated by when the stored data was stored, never by the last trade
       // date; see lib/freshness.js for why that distinction cost a bug.
       warehouseAsOf: storedAsOf(servedFromWarehouse, { ...(stored ?? {}), pricesAsOf: chart.storedAsOf }),
@@ -771,13 +803,21 @@ const routes = {
     }
 
     const basis = url.searchParams.get('basis') === 'now' ? 'now' : 'then';
+    const requested = url.searchParams.get('measure');
+    const measure = STUDY_MEASURES.includes(requested) ? requested : 'overall';
     const windows = [1, 3, 5, 10, 20];
 
     const timelines = await gradeTimelines();
 
-    const current = await cached('grades:current', 60 * 60_000, async () => {
+    const current = await cached(`grades:current:${measure}`, 60 * 60_000, async () => {
       const rows = await warehouse.screener();
-      return new Map(rows.filter((r) => r.grade).map((r) => [r.symbol, r.grade]));
+      const gradeOf = (r) =>
+        measure === 'business'
+          ? gradeFor(r.business_score)
+          : measure === 'valuation'
+            ? gradeFor(r.pillar_valuation)
+            : r.grade;
+      return new Map(rows.filter((r) => gradeOf(r)).map((r) => [r.symbol, gradeOf(r)]));
     });
 
     const today = new Date();
@@ -804,7 +844,7 @@ const routes = {
         continue;
       }
 
-      const grades = basis === 'now' ? current : gradesAsOf(timelines, start);
+      const grades = basis === 'now' ? current : gradesAsOf(timelines, start, measure);
       const study = gradePortfolios(covered, grades, years);
 
       results.push({
@@ -818,6 +858,7 @@ const routes = {
 
     return {
       basis,
+      measure,
       windows: results,
       gradeOrder: GRADE_ORDER,
       graded: timelines.size,

@@ -148,7 +148,27 @@ const GRADE_BASIS = [
  * by tens of points, so the mean is what the portfolio really earned while the
  * median is what its typical member did. Neither alone is the answer.
  */
+const GRADE_MEASURE = [
+  ['overall', 'Overall', 'The blended grade: the business and its price together.'],
+  ['business', 'Business', 'Graded on the business alone, the overall without its valuation pillar. Asks whether better companies did better.'],
+  ['valuation', 'Valuation', 'Graded on the valuation pillar alone. Asks whether cheaper companies did better, whatever their quality.'],
+];
+
 function renderGradeStudy({ node, data, state, handlers }) {
+  const measurePicker = el(
+    'div',
+    { class: 'segmented' },
+    ...GRADE_MEASURE.map(([key, label, title]) =>
+      el('button', {
+        type: 'button',
+        text: label,
+        title,
+        'aria-pressed': String((state.measure ?? 'overall') === key),
+        onclick: () => key !== (state.measure ?? 'overall') && handlers.onMeasure(key),
+      }),
+    ),
+  );
+
   const basisPicker = el(
     'div',
     { class: 'segmented' },
@@ -164,7 +184,7 @@ function renderGradeStudy({ node, data, state, handlers }) {
   );
 
   if (data?.error) {
-    render(node, el('div', { class: 'card' }, basisPicker, el('p', { class: 'error-note', text: data.error })));
+    render(node, el('div', { class: 'card' }, measurePicker, basisPicker, el('p', { class: 'error-note', text: data.error })));
     return;
   }
   if (!data) {
@@ -173,6 +193,7 @@ function renderGradeStudy({ node, data, state, handlers }) {
       el(
         'div',
         { class: 'card' },
+        measurePicker,
         basisPicker,
         el('p', { class: 'empty', text: 'Grading every company at every past year end. This takes a moment the first time.' }),
       ),
@@ -208,7 +229,13 @@ function renderGradeStudy({ node, data, state, handlers }) {
       el('h3', { class: 'card-title', text: 'Equal-weight portfolios by grade' }),
       el('span', { class: 'card-sub', style: { marginBottom: 0 }, text: `${data.graded} S&P 500 companies graded` }),
     ),
-    el('div', { class: 'grade-controls' }, basisPicker, windowPicker),
+    el('div', { class: 'grade-controls' }, measurePicker, basisPicker, windowPicker),
+    state.measure === 'valuation' && state.basis !== 'now'
+      ? el('p', {
+          class: 'banner-inline',
+          text: 'A past valuation grade rests on the absolute multiple and yield alone. Where a multiple stood against its own history and its peers is only known for today.',
+        })
+      : null,
     state.basis === 'now'
       ? el('p', {
           class: 'banner-inline',

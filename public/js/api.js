@@ -32,5 +32,5 @@ export const fetchPortfolioScore = (holdings, opts) => get('/api/portfolio/score
 export const fetchFacets = (symbols, opts) => get('/api/portfolio/facets', { symbols }, opts);
 export const fetchDips = (holdings, opts) => get('/api/portfolio/dips', { holdings }, opts);
 export const fetchCompare = (symbols, years, opts) => get('/api/compare', { symbols, years }, opts);
-export const fetchGradeStudy = (basis, opts) => get('/api/compare/grades', { basis }, opts);
+export const fetchGradeStudy = (basis, measure, opts) => get('/api/compare/grades', { basis, measure }, opts);
 export const fetchScoreMovers = (range, opts) => get('/api/score-movers', { range }, opts);

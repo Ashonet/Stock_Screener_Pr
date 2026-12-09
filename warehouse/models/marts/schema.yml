@@ -104,6 +104,12 @@ models:
         tests: [{in_range: {min_value: 0, max_value: 100}}]
       - name: pillar_valuation
         tests: [{in_range: {min_value: 0, max_value: 100}}]
+      - name: business_score
+        description: The overall without its valuation pillar, how good the business is apart from its price.
+        tests: [{in_range: {min_value: 0, max_value: 100}}]
+      - name: score_version
+        description: Scoring method version, mirrors SCORE_VERSION in lib/score.js.
+        tests: [not_null]
 
   - name: dim_index_membership
     description: >

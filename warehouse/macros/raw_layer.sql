@@ -37,7 +37,9 @@
             pillar_balance_sheet,
             pillar_growth,
             pillar_profitability,
-            pillar_valuation
+            pillar_valuation,
+            business_score,
+            score_version
         from {{ this }}
     )
     to '{{ var("raw_dir") }}/score_history__{{ run_started_at.strftime("%Y-%m-%d") }}.jsonl.gz'

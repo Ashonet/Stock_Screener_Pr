@@ -17,6 +17,16 @@ with raw as (
         union_by_name = true
     )
 
+    -- Snapshots written before the scoring method was versioned carry neither
+    -- column, and until one that does has been written no file has them at
+    -- all. An empty typed stub makes them exist either way.
+    union all by name
+
+    select
+        cast(null as double)  as business_score,
+        cast(null as integer) as score_version
+    where false
+
 )
 
 select
@@ -30,7 +40,10 @@ select
     try_cast(pillar_balance_sheet as double)  as pillar_balance_sheet,
     try_cast(pillar_growth as double)         as pillar_growth,
     try_cast(pillar_profitability as double)  as pillar_profitability,
-    try_cast(pillar_valuation as double)      as pillar_valuation
+    try_cast(pillar_valuation as double)      as pillar_valuation,
+    try_cast(business_score as double)        as business_score,
+    -- Unstamped snapshots are the original method.
+    coalesce(try_cast(score_version as integer), 1) as score_version
 from raw
 where symbol is not null
 qualify row_number() over (partition by symbol, cast(score_date as date) order by overall_score) = 1
@@ -51,7 +64,9 @@ select
     cast(null as double)  as pillar_balance_sheet,
     cast(null as double)  as pillar_growth,
     cast(null as double)  as pillar_profitability,
-    cast(null as double)  as pillar_valuation
+    cast(null as double)  as pillar_valuation,
+    cast(null as double)  as business_score,
+    cast(null as integer) as score_version
 where false
 
 {% endif %}

@@ -8,7 +8,8 @@
  * re-sorting are instant.
  */
 
-import { el, render } from './dom.js';
+import { el, svg, render } from './dom.js';
+import { showTooltip, hideTooltip, tooltipBody } from './charts.js';
 import { DASH, compactCurrency, percent, ratio } from './format.js';
 
 const COLUMNS = [
@@ -18,6 +19,9 @@ const COLUMNS = [
   { key: 'scoring_basis', label: 'Basis', kind: 'basis', align: 'left' },
   { key: 'overall_score', label: 'Score', kind: 'score' },
   { key: 'grade', label: 'Grade', kind: 'text' },
+  // The overall without its valuation pillar: the business apart from its
+  // price. Read against the Value column, which is the price apart from it.
+  { key: 'business_score', label: 'Business', kind: 'pillar' },
   { key: 'pillar_dividend', label: 'Income', kind: 'pillar' },
   { key: 'pillar_balance_sheet', label: 'Balance', kind: 'pillar' },
   { key: 'pillar_growth', label: 'Growth', kind: 'pillar' },
@@ -58,6 +62,162 @@ function formatCell(value, kind) {
     default:
       return String(value);
   }
+}
+
+/* ------------------------------------------------- business against valuation */
+
+/**
+ * Where "strong", "weak", "cheap" and "dear" begin.
+ *
+ * Screening lines, not findings. They sit on the same 0-100 scale the pillars
+ * are coloured on, and the bands between them are left unnamed on purpose: a
+ * business scoring 55 is neither, and a preset that claimed it would be
+ * sorting noise.
+ */
+const STRONG = 70;
+const WEAK = 45;
+const CHEAP = 60;
+const DEAR = 40;
+
+const QUADRANTS = [
+  ['all', 'All', null, () => true],
+  [
+    'strong-cheap',
+    'Strong and cheap',
+    `Business ${STRONG} or better, valuation ${CHEAP} or better. The corner worth reading first, and the one most likely to hold a company the market is right about.`,
+    (b, v) => b >= STRONG && v >= CHEAP,
+  ],
+  [
+    'strong-dear',
+    'Strong but dear',
+    `Business ${STRONG} or better, valuation under ${DEAR}. Good companies at prices that already say so.`,
+    (b, v) => b >= STRONG && v < DEAR,
+  ],
+  [
+    'weak-cheap',
+    'Weak but cheap',
+    `Business under ${WEAK}, valuation ${CHEAP} or better. Cheap for a reason more often than not.`,
+    (b, v) => b < WEAK && v >= CHEAP,
+  ],
+];
+
+const inQuadrant = (row, key) => {
+  const test = QUADRANTS.find(([k]) => k === key)?.[3] ?? QUADRANTS[0][3];
+  if (key === 'all' || !key) return true;
+  return Number.isFinite(row.business_score) && Number.isFinite(row.pillar_valuation)
+    ? test(row.business_score, row.pillar_valuation)
+    : false;
+};
+
+/**
+ * Every company as a point: how good the business is against how much of it
+ * the price buys.
+ *
+ * One series, so no legend; the two axes are the whole encoding. The table
+ * below is the same rows, which is the view for anyone who cannot use this one.
+ * Both scores are whole numbers, so companies stack on the same spot; the
+ * points are translucent so a stack reads darker rather than as one company.
+ */
+/**
+ * Whether the reader has the plot open. Kept here rather than read off the
+ * element, because every sort and filter rebuilds the card, and a plot that
+ * closed itself each time a column was clicked would be unusable.
+ */
+let plotOpen = false;
+
+function quadrantChart(rows, active, handlers) {
+  const W = 720;
+  const H = 320;
+  const pad = { left: 44, right: 16, top: 14, bottom: 40 };
+  const x = (v) => pad.left + (v / 100) * (W - pad.left - pad.right);
+  const y = (b) => H - pad.bottom - (b / 100) * (H - pad.top - pad.bottom);
+
+  const points = rows.filter((r) => Number.isFinite(r.business_score) && Number.isFinite(r.pillar_valuation));
+  if (!points.length) return null;
+
+  const axisText = { fill: 'var(--text-muted)', fontSize: '11px' };
+  const guide = (x1, y1, x2, y2) =>
+    svg('line', { x1, y1, x2, y2, stroke: 'var(--axis)', 'stroke-width': 1, 'stroke-dasharray': '3 4' });
+  const corner = (text, px, py, anchor) =>
+    svg('text', { x: px, y: py, 'text-anchor': anchor, style: { fill: 'var(--text-secondary)', fontSize: '11px', fontWeight: '600' }, text });
+
+  const dot = (row) => {
+    const on = inQuadrant(row, active);
+    return svg('circle', {
+      cx: x(row.pillar_valuation),
+      cy: y(row.business_score),
+      r: 3.5,
+      fill: on ? 'var(--series-1)' : 'var(--axis)',
+      'fill-opacity': on ? 0.5 : 0.3,
+      style: { cursor: 'pointer' },
+      tabindex: -1,
+      onmousemove: (event) =>
+        showTooltip(
+          event.clientX,
+          event.clientY,
+          tooltipBody(`${row.symbol} · ${row.name ?? ''}`, [
+            { label: 'Business', value: String(Math.round(row.business_score)) },
+            { label: 'Valuation', value: String(Math.round(row.pillar_valuation)) },
+            { label: 'Overall', value: row.overall_score == null ? DASH : `${Math.round(row.overall_score)} · ${row.grade ?? ''}` },
+          ]),
+        ),
+      onmouseleave: hideTooltip,
+      onclick: () => {
+        hideTooltip();
+        handlers.onSelectSymbol(row.symbol);
+      },
+    });
+  };
+
+  // Highlighted points last, so a company in the chosen corner is never
+  // hidden under one that is not.
+  const ordered = [...points].sort((a, b) => Number(inQuadrant(a, active)) - Number(inQuadrant(b, active)));
+
+  return el(
+    'details',
+    {
+      class: 'quadrant',
+      // Closed until asked for. The table is the screener; the plot is a
+      // second way to read it.
+      open: plotOpen,
+      ontoggle: (event) => {
+        plotOpen = event.target.open;
+      },
+    },
+    el('summary', { text: 'Business against valuation' }),
+    svg(
+      'svg',
+      {
+        viewBox: `0 0 ${W} ${H}`,
+        role: 'img',
+        'aria-label': `${points.length} companies plotted by business score against valuation score. The table below lists the same companies.`,
+        class: 'quadrant-plot',
+      },
+      // Frame and the lines the presets are drawn on.
+      svg('rect', { x: x(0), y: y(100), width: x(100) - x(0), height: y(0) - y(100), fill: 'none', stroke: 'var(--gridline)' }),
+      guide(x(CHEAP), y(0), x(CHEAP), y(100)),
+      guide(x(DEAR), y(0), x(DEAR), y(100)),
+      guide(x(0), y(STRONG), x(100), y(STRONG)),
+      guide(x(0), y(WEAK), x(100), y(WEAK)),
+      ...[0, 25, 50, 75, 100].flatMap((tick) => [
+        svg('text', { x: x(tick), y: H - pad.bottom + 15, 'text-anchor': 'middle', style: axisText, text: tick }),
+        svg('text', { x: pad.left - 8, y: y(tick) + 4, 'text-anchor': 'end', style: axisText, text: tick }),
+      ]),
+      svg('text', { x: x(50), y: H - 6, 'text-anchor': 'middle', style: axisText, text: 'Valuation score  (dearer ←  → cheaper)' }),
+      svg('text', {
+        x: 12,
+        y: y(50),
+        'text-anchor': 'middle',
+        transform: `rotate(-90 12 ${y(50)})`,
+        style: axisText,
+        text: 'Business score',
+      }),
+      ...ordered.map(dot),
+      corner('Strong and cheap', x(100) - 6, y(100) + 14, 'end'),
+      corner('Strong but dear', x(0) + 6, y(100) + 14, 'start'),
+      corner('Weak but cheap', x(100) - 6, y(0) - 6, 'end'),
+    ),
+  );
 }
 
 const INDEX_LABEL = { sp500: 'S&P 500', nasdaq: 'Nasdaq', russell2000: 'Russell 2000' };
@@ -118,7 +278,8 @@ export function renderScreener({ node, data, state, handlers }) {
     return;
   }
 
-  const rows = [...data.rows].sort((a, b) => {
+  const quadrant = state.quadrant ?? 'all';
+  const rows = data.rows.filter((row) => inQuadrant(row, quadrant)).sort((a, b) => {
     const column = COLUMNS.find((c) => c.key === state.sortKey) ?? COLUMNS[4];
     const av = cellValue(a, column);
     const bv = cellValue(b, column);
@@ -266,7 +427,30 @@ export function renderScreener({ node, data, state, handlers }) {
         ),
       ),
     ),
+    el(
+      'div',
+      { class: 'filter-row', style: { marginBottom: '14px' } },
+      el(
+        'div',
+        { class: 'filter-group' },
+        el('span', { class: 'filter-label', text: 'Quality and price' }),
+        el(
+          'div',
+          { class: 'segmented' },
+          ...QUADRANTS.map(([key, label, title]) =>
+            el('button', {
+              type: 'button',
+              text: label,
+              title,
+              'aria-pressed': String(quadrant === key),
+              onclick: () => handlers.onQuadrant(key),
+            }),
+          ),
+        ),
+      ),
+    ),
     coverageNote(data.coverage),
+    quadrantChart(data.rows, quadrant, handlers),
     el('div', { class: 'table-scroll screener-scroll' }, el('table', { class: 'data screener' }, el('thead', {}, header), body)),
     el('p', {
       class: 'card-sub',

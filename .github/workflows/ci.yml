@@ -76,6 +76,12 @@ jobs:
         working-directory: warehouse
         run: dbt build --profiles-dir .
 
+      # The scoring model exists in SQL and in JavaScript. This is the only
+      # thing that compares them, and it needs the warehouse the step above
+      # just built, which is why it is not part of the unit tests.
+      - name: SQL and JavaScript scorers agree
+        run: node --test --test-reporter=spec test/parity.test.js
+
       - name: Upload dbt artifacts
         if: always()
         uses: actions/upload-artifact@v5

@@ -183,11 +183,11 @@ const state = {
   },
   mix: { facet: 'sector' },
   screenerData: null,
-  screener: { sortKey: 'overall_score', sortDir: 'desc', basis: 'all', sector: 'all', index: 'all' },
+  screener: { sortKey: 'overall_score', sortDir: 'desc', basis: 'all', sector: 'all', index: 'all', quadrant: 'all' },
   mapData: null,
   map: { mode: 'change' },
   compareData: null,
-  compare: { symbols: [], years: 10, mode: 'total', tab: 'tickers', grades: { basis: 'then', years: 3 } },
+  compare: { symbols: [], years: 10, mode: 'total', tab: 'tickers', grades: { basis: 'then', measure: 'overall', years: 3 } },
   gradeStudy: null,
   gradeToken: 0,
   editingHolding: null,
@@ -1312,6 +1312,13 @@ function renderCompareView() {
         renderCompareView();
         loadGradeStudy();
       },
+      // Which score the portfolios are formed on. Also the server's to answer.
+      onMeasure: (measure) => {
+        state.compare.grades.measure = measure;
+        state.gradeStudy = null;
+        renderCompareView();
+        loadGradeStudy();
+      },
       onYears: (years) => {
         state.compare.grades.years = years;
         renderCompareView();
@@ -1326,7 +1333,7 @@ function renderCompareView() {
 async function loadGradeStudy() {
   const token = ++state.gradeToken;
   try {
-    const data = await api.fetchGradeStudy(state.compare.grades.basis);
+    const data = await api.fetchGradeStudy(state.compare.grades.basis, state.compare.grades.measure);
     if (token !== state.gradeToken) return;
     state.gradeStudy = data;
   } catch (err) {
@@ -1420,6 +1427,17 @@ function showMapView() {
   if (!state.mapData) loadMap();
 }
 
+/** Statement lines as a reader would name them, for the gap-fill notice. */
+const STATEMENT_LINE_NAMES = {
+  totalRevenue: 'revenue',
+  dilutedEPS: 'diluted EPS',
+  basicEPS: 'basic EPS',
+  ebitda: 'EBITDA',
+  dilutedAverageShares: 'share count',
+  researchAndDevelopment: 'R&D',
+  sellingGeneralAndAdministration: 'SG&A',
+};
+
 /* ----------------------------------------------------------------- screener */
 
 function renderScreenerView() {
@@ -1447,6 +1465,11 @@ function renderScreenerView() {
       onFilter: (patch) => {
         Object.assign(state.screener, patch);
         loadScreener();
+      },
+      // Narrows rows already on the page, so nothing needs fetching.
+      onQuadrant: (quadrant) => {
+        state.screener.quadrant = quadrant;
+        renderScreenerView();
       },
     },
   });
@@ -1699,6 +1722,23 @@ function renderHero(stock) {
 
   // Stored data is labelled, never passed off as live. A reader deciding on
   // these numbers should know whether they are today's.
+  // The feed answered but left whole lines out. Said plainly, because the
+  // figures filling the gap are not today's and one of them may be an estimate.
+  const lines = stock.statementLines ?? {};
+  if (lines.stored?.length || lines.derived?.length) {
+    const named = (keys) => keys.map((key) => STATEMENT_LINE_NAMES[key] ?? key).join(', ');
+    const parts = [];
+    if (lines.stored?.length) parts.push(`${named(lines.stored)} from the stored statements`);
+    if (lines.derived?.length) parts.push(`${named(lines.derived)} worked out from the lines that did arrive`);
+    dom.hero.append(
+      el('div', {
+        class: 'banner',
+        style: { gridColumn: '1 / -1' },
+        text: `The live statements arrived with lines missing. Filled in: ${parts.join('; ')}.`,
+      }),
+    );
+  }
+
   if (stock.servedFromWarehouse?.length) {
     const served = stock.servedFromWarehouse;
     const asOf = stock.warehouseAsOf ? ` as of ${isoDate(stock.warehouseAsOf)}` : '';
@@ -2149,6 +2189,31 @@ function renderScore(stock) {
           el('span', { class: 'score-grade', style: { color: scoreTone(score.overall) }, text: score.grade }),
           el('span', { class: 'score-band-label', text: score.band }),
         ),
+        score.business != null
+          ? el(
+              'div',
+              { class: 'score-split' },
+              el(
+                'abbr',
+                {
+                  class: 'stat-hint',
+                  title:
+                    'The overall score without its valuation pillar: how good the business is, whatever it costs. A wonderful company at a high price scores well here and poorly on valuation.',
+                  text: 'Business',
+                },
+              ),
+              el('span', { class: 'score-split-value', style: { color: scoreTone(score.business) }, text: score.business }),
+              el(
+                'abbr',
+                {
+                  class: 'stat-hint',
+                  title: 'The valuation pillar alone: how much of the business today’s price buys.',
+                  text: 'Valuation',
+                },
+              ),
+              el('span', { class: 'score-split-value', style: { color: scoreTone(score.valuation) }, text: score.valuation ?? DASH }),
+            )
+          : null,
         score.coverage < 100
           ? el('div', { class: 'score-coverage', text: `${score.coverage}% of pillars had data` })
           : null,
@@ -2178,7 +2243,8 @@ function renderScore(stock) {
         text:
           'Five pillars, each 0-100, combined into a weighted score: dividend safety 25%, balance sheet 25%, ' +
           'growth 20%, profitability 15%, valuation 15%. A pillar with no data is dropped and its weight ' +
-          'is shared by the rest.',
+          'is shared by the rest. The business score is the same blend without valuation, so the quality of ' +
+          'the company and the price asked for it can be read apart.',
       }),
       el(
         'ul',
@@ -2189,6 +2255,12 @@ function renderScore(stock) {
               ? 'REITs are scored on FFO (net income + depreciation), because depreciation on property that is holding its value pushes reported earnings (and therefore EPS, P/E and any earnings-based payout ratio) far below the cash the business actually produces.'
               : 'Operating companies are scored on reported earnings, free cash flow and P/E. A REIT would be scored on FFO instead.',
         }),
+        score.basis === 'reit'
+          ? null
+          : el('li', {
+              text:
+                'Outside financials, profitability also counts return on invested capital, which unlike return on equity is not lifted by leverage or buybacks, and valuation also counts enterprise value over free cash flow, which prices the debt along with the shares. Neither means much for a bank or insurer, whose debt is its raw material, so they are scored without them.',
+            }),
         el('li', {
           text:
             score.basis === 'reit'

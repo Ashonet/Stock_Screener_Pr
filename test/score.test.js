@@ -139,3 +139,80 @@ describe('buildScore', () => {
     }
   });
 });
+
+describe('capital-based measures', () => {
+  const metric = (score, title, label) =>
+    score.pillars.find((p) => p.title === title).metrics.find((m) => m.label === label);
+
+  /** The fixture with the lines ROIC needs. Invested capital: 800 + 1300 - 100 = 2000. */
+  function withCapital(extra = {}, summary = {}) {
+    const f = fixture({ summary });
+    f.financials = f.financials.map((y) => ({ ...y, stockholdersEquity: 1300, taxRateForCalcs: 0.2, ...extra }));
+    return f;
+  }
+
+  test('ROIC is after-tax operating profit over debt plus equity, net of cash', () => {
+    const roic = metric(buildScore(withCapital()), 'Profitability', 'Return on invested capital');
+    assert.equal(roic.display, '12.0%'); // 300 * (1 - 0.2) / 2000
+  });
+
+  test('ROIC does not move when debt retires equity, which is what lifts ROE', () => {
+    // A leveraged buyback: 500 of equity replaced by 500 of debt. Invested
+    // capital is unchanged, so the return on it must be too.
+    const before = metric(buildScore(withCapital()), 'Profitability', 'Return on invested capital');
+    const after = metric(
+      buildScore(withCapital({ totalDebt: 1300, stockholdersEquity: 800 })),
+      'Profitability',
+      'Return on invested capital',
+    );
+    assert.equal(after.display, before.display);
+  });
+
+  test('an unusable tax rate falls back rather than producing a wild NOPAT', () => {
+    const roic = metric(
+      buildScore(withCapital({ taxRateForCalcs: 4, pretaxIncome: 250, taxProvision: 50 })),
+      'Profitability',
+      'Return on invested capital',
+    );
+    assert.equal(roic.display, '12.0%'); // implied 50 / 250 = 20%
+  });
+
+  test('negative invested capital leaves ROIC unscored rather than negative', () => {
+    const roic = metric(buildScore(withCapital({ stockholdersEquity: -900 })), 'Profitability', 'Return on invested capital');
+    assert.equal(roic.score, null);
+  });
+
+  test('EV / FCF prices the debt along with the shares', () => {
+    const ev = metric(buildScore(withCapital()), 'Valuation', 'EV / free cash flow');
+    assert.equal(ev.display, '44.7×'); // (6000 + 800 - 100) / 150
+  });
+
+  test('negative free cash flow scores zero instead of dropping out', () => {
+    const ev = metric(buildScore(withCapital({ freeCashFlow: -50 })), 'Valuation', 'EV / free cash flow');
+    assert.equal(ev.score, 0);
+  });
+
+  test('financials and REITs are scored without either', () => {
+    const bank = buildScore(withCapital({}, { summaryProfile: { industry: 'Banks - Regional', sector: 'Financial Services' } }));
+    const reit = buildScore(withCapital({}, { summaryProfile: { industry: 'REIT - Retail', sector: 'Real Estate' } }));
+    for (const score of [bank, reit]) {
+      const labels = score.pillars.flatMap((p) => p.metrics.map((m) => m.label));
+      assert.ok(!labels.includes('Return on invested capital'));
+      assert.ok(!labels.includes('EV / free cash flow'));
+    }
+  });
+
+  test('the business score is the overall without valuation', () => {
+    // Same company at two prices: the business has not changed, so its score
+    // must not, while the overall and the valuation pillar both should.
+    const cheap = buildScore(withCapital());
+    const dear = withCapital();
+    dear.summary.price = { marketCap: 60000, regularMarketPrice: 600 };
+    dear.summary.summaryDetail = { ...dear.summary.summaryDetail, trailingPE: 300 };
+    const expensive = buildScore(dear);
+
+    assert.equal(expensive.business, cheap.business);
+    assert.ok(expensive.valuation < cheap.valuation);
+    assert.ok(expensive.overall < cheap.overall);
+  });
+});
